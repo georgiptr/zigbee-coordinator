@@ -1,0 +1,10 @@
+/target/
+/.tools/
+/.cargo-home/
+/.development/
+/config.json
+/remote.key
+/remote.enabled
+*.log
+*.log.1
+*.profraw

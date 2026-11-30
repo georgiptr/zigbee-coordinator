@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "coordinator_usb": { "vid": 4292, "pid": 60000 },
+  "network": {
+    "coordinator_ieee": "0011223344556600",
+    "extended_pan_id": "001122334455eeff",
+    "pan_id": 4660,
+    "channel": 20
+  },
+  "listen_only": true,
+  "devices": {
+    "button1": { "ieee": "0011223344556601", "endpoint": 1 },
+    "button2": { "ieee": "0011223344556602", "endpoint": 1 },
+    "plug_lamp": { "ieee": "0011223344556603", "endpoint": 1 },
+    "plug_tv_lamp": { "ieee": "0011223344556604", "endpoint": 1 }
+  },
+  "rules": [
+    { "source": "button1", "command": "toggle", "target": "plug_lamp", "send": "toggle" },
+    { "source": "button1", "command": "on", "target": "plug_tv_lamp", "send": "toggle" },
+    { "source": "button2", "command": "toggle", "target": "plug_lamp", "send": "toggle" },
+    { "source": "button2", "command": "on", "target": "plug_tv_lamp", "send": "toggle" }
+  ]
+}

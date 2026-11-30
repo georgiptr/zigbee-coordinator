@@ -1,0 +1,20 @@
+{
+  "coordinator_usb": {"vid": 4292, "pid": 60000, "model": "SONOFF ZBDongle-P / CP210x"},
+  "network": {
+    "coordinator_ieee": "0011223344556600",
+    "extended_pan_id": "001122334455eeff",
+    "pan_id": 4660,
+    "channel": 20
+  },
+  "devices": {
+    "plug_lamp": {"name": "Lamp", "ieee": "0011223344556603", "endpoint": 1, "model": "IKEA E1603"},
+    "plug_tv_lamp": {"name": "TV lamp", "ieee": "0011223344556604", "endpoint": 1, "model": "SONOFF S60ZBTPF"},
+    "button1": {"name": "First button", "ieee": "0011223344556601", "endpoint": 1, "model": "SONOFF SNZB-01"},
+    "button2": {"name": "Second button", "ieee": "0011223344556602", "endpoint": 1, "model": "SONOFF SNZB-01"}
+  },
+  "pairing_router": "plug_lamp",
+  "verified_bindings": {"button1": "coordinator", "button2": "coordinator"},
+  "verified_coordinator_rules": [
+    {"source": "button1", "command": "on", "target": "plug_tv_lamp", "send": "toggle"}
+  ]
+}

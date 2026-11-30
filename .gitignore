@@ -1,0 +1,10 @@
+# Local caches left at the repository root by earlier Configurator versions.
+/.cache/
+/.coverage
+/.venv/
+
+# Machine-specific rules and helpers
+AGENTS.local.md
+/.local/
+# Release packages
+/dist/
