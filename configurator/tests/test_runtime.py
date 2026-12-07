@@ -49,7 +49,11 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(json.loads(output)["value"]["port"], "SIMULATED")
                 comports.assert_not_called()
             version = io.StringIO()
-            with contextlib.redirect_stdout(version), self.assertRaises(SystemExit) as exit:
+            with (
+                patch.object(cli, "ROOT", self.root),
+                contextlib.redirect_stdout(version),
+                self.assertRaises(SystemExit) as exit,
+            ):
                 cli.main(["--version"])
             self.assertEqual(exit.exception.code, 0)
             self.assertEqual(version.getvalue().strip(), "Zigbee Configurator 1.0.0")

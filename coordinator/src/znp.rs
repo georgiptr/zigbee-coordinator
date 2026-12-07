@@ -257,8 +257,7 @@ pub struct Incoming {
 }
 
 fn short_source(data: &[u8]) -> Option<SourceAddress> {
-    let address = le16(data)?;
-    (address != 0 && address < 0xfff8).then_some(SourceAddress::Short(address))
+    device_short_address(data).map(SourceAddress::Short)
 }
 
 impl Incoming {
@@ -350,13 +349,18 @@ pub fn network_address_request(target: Ieee) -> [u8; 10] {
     bytes
 }
 
+pub fn device_short_address(data: &[u8]) -> Option<u16> {
+    let address = le16(data)?;
+    (address != 0 && address < 0xfff8).then_some(address)
+}
+
+// The network-address and IEEE-address replies have the same payload layout.
 pub fn network_address_response(data: &[u8], target: Ieee) -> Option<u16> {
     let [0, body @ ..] = data else { return None };
     if ieee(body)? != target {
         return None;
     }
-    let address = le16(body.get(8..)?)?;
-    (address != 0 && address < 0xfff8).then_some(address)
+    device_short_address(body.get(8..)?)
 }
 
 pub fn data_request(address: u16, endpoint: u8, id: u8, command: Command) -> [u8; 13] {

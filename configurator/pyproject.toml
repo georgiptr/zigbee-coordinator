@@ -1,6 +1,6 @@
 [project]
 name = "zigbee-maintenance"
-version = "1.0.0"
+version = "1.0.1"
 description = "Agent-guided maintenance of an existing local Zigbee network"
 license = "MIT"
 requires-python = ">=3.13"

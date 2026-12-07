@@ -9,6 +9,7 @@ use std::{
 };
 
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+const DEVICE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PRESS_AGE: Duration = Duration::from_secs(2);
 const DUPLICATE_WINDOW: Duration = Duration::from_secs(2);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
@@ -49,11 +50,15 @@ pub struct Radio<T> {
     session: Session<T>,
     transaction: u8,
     timeout: Duration,
+    device_timeout: Duration,
 }
 
 impl<T: Read + Write> Radio<T> {
     pub fn new(wire: T) -> Self {
-        Self::with_timeout(wire, REQUEST_TIMEOUT)
+        Self {
+            device_timeout: DEVICE_RESPONSE_TIMEOUT,
+            ..Self::with_timeout(wire, REQUEST_TIMEOUT)
+        }
     }
 
     pub fn with_timeout(wire: T, timeout: Duration) -> Self {
@@ -61,6 +66,7 @@ impl<T: Read + Write> Radio<T> {
             session: Session::new(wire, timeout),
             transaction: 0,
             timeout,
+            device_timeout: timeout,
         }
     }
 
@@ -208,24 +214,69 @@ impl<T: Read + Write> Radio<T> {
         self.session.serial()
     }
 
+    fn verify_address(
+        &mut self,
+        target: Ieee,
+        address: u16,
+        running: &impl Fn() -> bool,
+    ) -> Result<bool, String> {
+        let [low, high] = address.to_le_bytes();
+        let after = self.session.watermark();
+        let status = self.session.request(5, 1, &[low, high, 0, 0], running)?;
+        if status.first() != Some(&0) {
+            return Ok(false);
+        }
+        let found = self
+            .session
+            .wait(after, self.device_timeout, running, |frame| {
+                frame.is(0x45, 0x81)
+                    && znp::le16(frame.data.get(9..).unwrap_or_default()) == Some(address)
+            })?;
+        Ok(
+            found.and_then(|frame| znp::network_address_response(&frame.data, target))
+                == Some(address),
+        )
+    }
+
     fn deliver(
         &mut self,
         action: Action,
         running: &impl Fn() -> bool,
     ) -> Result<Option<String>, String> {
-        let after = self.session.watermark();
-        let request = znp::network_address_request(action.target.ieee);
-        let response = self.session.request(5, 0, &request, running)?;
-        if let Err(error) = check_status(&response, "resolve plug address") {
-            return Ok(Some(error));
-        }
-        let found = self.session.wait(after, self.timeout, running, |frame| {
-            frame.is(0x45, 0x80)
-                && znp::ieee(frame.data.get(1..).unwrap_or_default()) == Some(action.target.ieee)
-        })?;
-        let Some(address) =
-            found.and_then(|frame| znp::network_address_response(&frame.data, action.target.ieee))
-        else {
+        let target = action.target.ieee;
+        let known = self
+            .session
+            .request(7, 0x40, &target.0.to_le_bytes(), running)?;
+        let known = znp::device_short_address(&known);
+        // A sleepy child may be reachable by unicast even when nobody answers discovery.
+        let verified = if let Some(address) = known
+            && self.verify_address(target, address, running)?
+        {
+            Some(address)
+        } else {
+            let after = self.session.watermark();
+            let request = znp::network_address_request(target);
+            let response = self.session.request(5, 0, &request, running)?;
+            if let Err(error) = check_status(&response, "resolve plug address") {
+                return Ok(Some(error));
+            }
+            let found = self.session.wait(after, self.timeout, running, |frame| {
+                frame.is(0x45, 0x80)
+                    && znp::ieee(frame.data.get(1..).unwrap_or_default()) == Some(target)
+            })?;
+            let discovered =
+                found.and_then(|frame| znp::network_address_response(&frame.data, target));
+            match discovered {
+                Some(address)
+                    if Some(address) != known
+                        && self.verify_address(target, address, running)? =>
+                {
+                    Some(address)
+                }
+                _ => None,
+            }
+        };
+        let Some(address) = verified else {
             return Ok(Some(
                 "no verified short address for plug; command dropped".into(),
             ));
@@ -244,7 +295,7 @@ impl<T: Read + Write> Radio<T> {
         }
         let confirmation = self
             .session
-            .wait(after, self.timeout, running, |frame| {
+            .wait(after, self.device_timeout, running, |frame| {
                 frame.is(0x44, 0x80) && frame.data.get(1..) == Some(&[ENDPOINT, transaction])
             })
             .map_err(|error| format!("delivery uncertain; no retry ({error})"))?;

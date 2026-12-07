@@ -362,10 +362,33 @@ impl Wire {
     }
 
     fn resolve_target(&self, identity: Ieee, short: u16) {
+        self.known_target(0xfffe);
+        self.discover_target(identity, short);
+        self.verify_target(identity, short);
+    }
+
+    fn known_target(&self, short: u16) {
+        self.response(7, 0x40, short.to_le_bytes(), None);
+    }
+
+    fn discover_target(&self, identity: Ieee, short: u16) {
+        self.address_reply(0, identity, short);
+    }
+
+    fn verify_target(&self, identity: Ieee, short: u16) {
+        self.address_reply(1, identity, short);
+    }
+
+    fn address_reply(&self, command: u8, identity: Ieee, short: u16) {
         let mut response = vec![0];
         response.extend_from_slice(&identity.0.to_le_bytes());
         response.extend_from_slice(&short.to_le_bytes());
-        self.response(5, 0, [0], Some(Frame::new(0x45, 0x80, response)));
+        self.response(
+            5,
+            command,
+            [0],
+            Some(Frame::new(0x45, 0x80 | command, response)),
+        );
     }
 
     fn prepare_active(&self) {
@@ -677,6 +700,94 @@ fn receives_routes_and_sends_each_gesture_once_to_its_current_address() {
 }
 
 #[test]
+fn reaches_a_reparented_device_through_the_dongles_current_address() {
+    let wire = Wire::default();
+    let mut radio = wire.radio();
+    let mut recent = RecentPresses::default();
+    let cfg = config();
+    wire.resolve_target(IKEA, 0x9988);
+    wire.response(4, 1, [0], Some(Frame::new(0x44, 0x80, [0, 1, 1])));
+    press(
+        &wire,
+        &mut radio,
+        &cfg,
+        &mut recent,
+        extended(1, Command::Toggle),
+    )
+    .1
+    .unwrap();
+
+    wire.known_target(0x7766);
+    wire.verify_target(IKEA, 0x7766);
+    wire.response(4, 1, [0], Some(Frame::new(0x44, 0x80, [0, 1, 2])));
+    let (events, result) = press(
+        &wire,
+        &mut radio,
+        &cfg,
+        &mut recent,
+        extended(2, Command::Toggle),
+    );
+    result.unwrap();
+    assert_eq!(
+        events[1],
+        Event::Confirmed(Action {
+            target: device(IKEA),
+            command: Command::Toggle
+        })
+    );
+    assert_eq!(wire.sent(0x25, 0).len(), 1);
+    assert_eq!(wire.sent(0x25, 1)[1].data, [0x66, 0x77, 0, 0]);
+    assert_eq!(
+        wire.sent(0x24, 1)[1].data,
+        znp::data_request(0x7766, 1, 2, Command::Toggle)
+    );
+}
+
+#[test]
+fn checks_for_a_new_address_when_the_known_address_belongs_to_another_device() {
+    let wire = Wire::default();
+    let mut radio = wire.radio();
+    let mut recent = RecentPresses::default();
+    let cfg = config();
+    wire.known_target(0x9988);
+    wire.verify_target(SONOFF, 0x9988);
+    wire.discover_target(IKEA, 0x7766);
+    wire.verify_target(IKEA, 0x7766);
+    wire.response(4, 1, [0], Some(Frame::new(0x44, 0x80, [0, 1, 1])));
+    let (events, result) = press(
+        &wire,
+        &mut radio,
+        &cfg,
+        &mut recent,
+        extended(1, Command::Toggle),
+    );
+    result.unwrap();
+    assert!(matches!(events[1], Event::Confirmed(_)));
+    assert_eq!(
+        wire.sent(0x24, 1),
+        [Frame::new(
+            0x24,
+            1,
+            znp::data_request(0x7766, 1, 1, Command::Toggle)
+        )]
+    );
+
+    wire.known_target(0x9988);
+    wire.verify_target(SONOFF, 0x9988);
+    wire.discover_target(IKEA, 0x9988);
+    let (events, result) = press(
+        &wire,
+        &mut radio,
+        &cfg,
+        &mut recent,
+        extended(2, Command::Toggle),
+    );
+    result.unwrap();
+    assert!(matches!(&events[1], Event::Failed(_, reason) if reason.contains("dropped")));
+    assert_eq!(wire.sent(0x24, 1).len(), 1);
+}
+
+#[test]
 fn listen_only_and_unknown_sources_cannot_send_actions() {
     let wire = Wire::default();
     let mut radio = wire.radio();
@@ -728,6 +839,7 @@ fn failures_report_dropped_commands_without_replaying_toggles() {
     let mut radio = wire.radio();
     let mut recent = RecentPresses::default();
     let cfg = config();
+    wire.known_target(0xfffe);
     wire.response(5, 0, [0x81], None);
     let (events, result) = press(
         &wire,
@@ -740,6 +852,7 @@ fn failures_report_dropped_commands_without_replaying_toggles() {
         result.is_ok()
             && matches!(&events[1], Event::Failed(_, reason) if reason.contains("resolve"))
     );
+    wire.known_target(0xfffe);
     wire.response(5, 0, [0], None);
     let (events, result) = press(
         &wire,
