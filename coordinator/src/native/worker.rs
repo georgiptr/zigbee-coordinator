@@ -163,7 +163,10 @@ fn serve(
     };
     let automate = || running() && !listener.enabled();
     if automate() {
-        if let Err(error) = radio.prepare(config.network, &automate) {
+        if let Err(error) = radio
+            .prepare(config.network, &automate)
+            .and_then(|()| radio.initialize_states(config, &automate))
+        {
             return if automate() {
                 Err(ConnectError::Fault(error))
             } else {
@@ -210,13 +213,20 @@ fn serve(
             health = Instant::now();
         }
         let mut log_error = None;
+        let mut action_failed = false;
         let result = radio.step(config, recent, &automate, |event| {
             let message = match event {
                 Event::Press { source, command } => {
                     format!("Received {command:?} from {source}")
                 }
+                Event::StateChanged { source, on } => {
+                    let state = if on { "on" } else { "off" };
+                    format!("{source} reported a change to {state}")
+                }
                 Event::Confirmed(action) => {
-                    publish(ready.clone());
+                    if !action_failed {
+                        publish(ready.clone());
+                    }
                     format!(
                         "Zigbee delivery confirmed: {:?} to {} ({} endpoint {})",
                         action.command,
@@ -226,6 +236,7 @@ fn serve(
                     )
                 }
                 Event::Failed(action, reason) => {
+                    action_failed = true;
                     publish(Status::Failed(reason.clone()));
                     format!(
                         "Action {:?} to {} ({} endpoint {}): {reason}",
@@ -260,15 +271,21 @@ pub fn simulate(config: &Config, log: &Path, command: Command) -> io::Result<()>
         ieee: Ieee(0x0011223344556601),
         endpoint: 1,
     };
-    let output = config.action(source, command).map_or_else(
-        || "no outgoing action".into(),
-        |action| {
-            format!(
-                "would send {:?} to {} endpoint {}",
-                action.command, action.target.ieee, action.target.endpoint
-            )
-        },
-    );
+    let actions = config.actions(source, command);
+    let output = if actions.is_empty() {
+        "no outgoing action".into()
+    } else {
+        actions
+            .iter()
+            .map(|action| {
+                format!(
+                    "would send {:?} to {} endpoint {}",
+                    action.command, action.target.ieee, action.target.endpoint
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     append(
         log,
         &format!("Development: simulated {command:?} from button1; {output}"),

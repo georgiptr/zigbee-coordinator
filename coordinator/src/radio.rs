@@ -1,9 +1,9 @@
 use crate::{
     config::{Action, Command, Config, Device, Ieee, Network},
-    znp::{self, ENDPOINT, Incoming, NetworkState, Session, SourceAddress},
+    znp::{self, ApplicationMessage, ENDPOINT, Incoming, NetworkState, Session, SourceAddress},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     io::{Read, Write},
     time::{Duration, Instant},
 };
@@ -13,6 +13,7 @@ const DEVICE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PRESS_AGE: Duration = Duration::from_secs(2);
 const DUPLICATE_WINDOW: Duration = Duration::from_secs(2);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
+const STATE_REPORT_WINDOW: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub struct RecentPresses(BTreeMap<(Device, u8, Command), Instant>);
@@ -42,8 +43,61 @@ impl RecentPresses {
 #[derive(Debug, Eq, PartialEq)]
 pub enum Event {
     Press { source: String, command: Command },
+    StateChanged { source: String, on: bool },
     Confirmed(Action),
     Failed(Action, String),
+}
+
+#[derive(Default)]
+struct ReportState {
+    on: Option<bool>,
+    initialized_through: u64,
+    expected: VecDeque<(u64, Command, Instant)>,
+}
+
+impl ReportState {
+    fn expire(&mut self) {
+        self.expected
+            .retain(|&(_, _, sent)| sent.elapsed() < STATE_REPORT_WINDOW);
+    }
+
+    fn sent(&mut self, command: Command, after: u64) {
+        self.expire();
+        self.expected.push_back((after, command, Instant::now()));
+    }
+
+    fn changed(&mut self, sequence: u64, on: bool) -> bool {
+        if sequence <= self.initialized_through {
+            return false;
+        }
+        self.expire();
+        let previous = self.on.replace(on);
+        if previous == Some(on) {
+            return false;
+        }
+        // Reports already received before a send can still be queued behind the button press.
+        while let Some(&(after, command, _)) = self.expected.front()
+            && sequence > after
+        {
+            self.expected.pop_front();
+            if command == Command::Toggle || (command == Command::On) == on {
+                return false;
+            }
+        }
+        previous.is_some()
+    }
+}
+
+enum AddressResolution {
+    Verified(u16),
+    Unavailable(String),
+}
+
+struct PendingDelivery {
+    action: Action,
+    after: u64,
+    transaction: u8,
+    started: Instant,
 }
 
 pub struct Radio<T> {
@@ -51,6 +105,7 @@ pub struct Radio<T> {
     transaction: u8,
     timeout: Duration,
     device_timeout: Duration,
+    states: BTreeMap<Device, ReportState>,
 }
 
 impl<T: Read + Write> Radio<T> {
@@ -67,6 +122,7 @@ impl<T: Read + Write> Radio<T> {
             transaction: 0,
             timeout,
             device_timeout: timeout,
+            states: BTreeMap::new(),
         }
     }
 
@@ -154,6 +210,62 @@ impl<T: Read + Write> Radio<T> {
         }
     }
 
+    pub fn initialize_states(
+        &mut self,
+        config: &Config,
+        running: &impl Fn() -> bool,
+    ) -> Result<(), String> {
+        self.states.clear();
+        for source in config.state_sources() {
+            let on = match self.resolve_address(source.ieee, running)? {
+                AddressResolution::Verified(address) => {
+                    self.read_state(source, address, running)?
+                }
+                AddressResolution::Unavailable(_) => None,
+            };
+            self.states.insert(
+                source,
+                ReportState {
+                    on,
+                    initialized_through: self.session.watermark(),
+                    ..ReportState::default()
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn read_state(
+        &mut self,
+        source: Device,
+        address: u16,
+        running: &impl Fn() -> bool,
+    ) -> Result<Option<bool>, String> {
+        let transaction = self.next_transaction();
+        let after = self.session.watermark();
+        let packet = znp::on_off_read_request(address, source.endpoint, transaction);
+        let status = self.session.request(4, 1, &packet, running)?;
+        if status.first() != Some(&0) {
+            return Ok(None);
+        }
+        let state = |frame: &znp::Frame| {
+            let message = ApplicationMessage::parse(frame)?;
+            let matches = match message.address {
+                SourceAddress::Short(value) => value == address,
+                SourceAddress::Extended(ieee) => ieee == source.ieee,
+            };
+            (matches && message.endpoint == source.endpoint)
+                .then(|| message.on_off_read(transaction))
+                .flatten()
+        };
+        let found = self
+            .session
+            .wait(after, self.device_timeout, running, |frame| {
+                state(frame).is_some()
+            })?;
+        Ok(found.as_ref().and_then(state))
+    }
+
     pub fn step(
         &mut self,
         config: &Config,
@@ -164,23 +276,13 @@ impl<T: Read + Write> Radio<T> {
         if !running() {
             return Ok(());
         }
-        if let Some(frame) = self.session.next_event(MAX_PRESS_AGE) {
+        if let Some((sequence, frame)) = self.session.next_sequenced_event(MAX_PRESS_AGE) {
             let Some(incoming) = Incoming::parse(&frame) else {
+                return self.handle_state_report(config, sequence, &frame, running, &mut report);
+            };
+            let Some(device) = self.source_device(incoming.address, incoming.endpoint, running)?
+            else {
                 return Ok(());
-            };
-            let ieee = match incoming.address {
-                SourceAddress::Extended(ieee) => Some(ieee),
-                SourceAddress::Short(address) => {
-                    let response =
-                        self.session
-                            .request(7, 0x41, &address.to_le_bytes(), running)?;
-                    znp::ieee(&response)
-                }
-            };
-            let Some(ieee) = ieee else { return Ok(()) };
-            let device = Device {
-                ieee,
-                endpoint: incoming.endpoint,
             };
             let Some(name) = config.name(device) else {
                 return Ok(());
@@ -192,20 +294,66 @@ impl<T: Read + Write> Radio<T> {
                 source: name.to_string(),
                 command: incoming.command,
             });
-            if let Some(action) = config.action(device, incoming.command) {
-                let outcome = self.deliver(action, running);
+            let actions = config.actions(device, incoming.command);
+            let result = self.dispatch(actions, running, &mut report);
+            if !actions.is_empty() {
                 recent.finished(device, incoming);
-                match outcome {
-                    Ok(None) => report(Event::Confirmed(action)),
-                    Ok(Some(reason)) => report(Event::Failed(action, reason)),
-                    Err(error) => {
-                        report(Event::Failed(action, error.clone()));
-                        return Err(error);
-                    }
-                }
             }
+            result?;
         } else {
             self.session.poll()?;
+        }
+        Ok(())
+    }
+
+    fn source_device(
+        &mut self,
+        address: SourceAddress,
+        endpoint: u8,
+        running: &impl Fn() -> bool,
+    ) -> Result<Option<Device>, String> {
+        let ieee = match address {
+            SourceAddress::Extended(ieee) => Some(ieee),
+            SourceAddress::Short(address) => {
+                let response = self
+                    .session
+                    .request(7, 0x41, &address.to_le_bytes(), running)?;
+                znp::ieee(&response)
+            }
+        };
+        Ok(ieee.map(|ieee| Device { ieee, endpoint }))
+    }
+
+    fn handle_state_report(
+        &mut self,
+        config: &Config,
+        sequence: u64,
+        frame: &znp::Frame,
+        running: &impl Fn() -> bool,
+        report: &mut impl FnMut(Event),
+    ) -> Result<(), String> {
+        if self.states.is_empty() {
+            return Ok(());
+        }
+        let Some(message) = ApplicationMessage::parse(frame) else {
+            return Ok(());
+        };
+        let Some(on) = message.on_off_report() else {
+            return Ok(());
+        };
+        let Some(device) = self.source_device(message.address, message.endpoint, running)? else {
+            return Ok(());
+        };
+        if self
+            .states
+            .get_mut(&device)
+            .is_some_and(|state| state.changed(sequence, on))
+        {
+            report(Event::StateChanged {
+                source: config.name(device).unwrap_or("device").to_string(),
+                on,
+            });
+            self.dispatch(config.state_actions(device), running, report)?;
         }
         Ok(())
     }
@@ -238,12 +386,11 @@ impl<T: Read + Write> Radio<T> {
         )
     }
 
-    fn deliver(
+    fn resolve_address(
         &mut self,
-        action: Action,
+        target: Ieee,
         running: &impl Fn() -> bool,
-    ) -> Result<Option<String>, String> {
-        let target = action.target.ieee;
+    ) -> Result<AddressResolution, String> {
         let known = self
             .session
             .request(7, 0x40, &target.0.to_le_bytes(), running)?;
@@ -258,7 +405,7 @@ impl<T: Read + Write> Radio<T> {
             let request = znp::network_address_request(target);
             let response = self.session.request(5, 0, &request, running)?;
             if let Err(error) = check_status(&response, "resolve plug address") {
-                return Ok(Some(error));
+                return Ok(AddressResolution::Unavailable(error));
             }
             let found = self.session.wait(after, self.timeout, running, |frame| {
                 frame.is(0x45, 0x80)
@@ -276,14 +423,86 @@ impl<T: Read + Write> Radio<T> {
                 _ => None,
             }
         };
-        let Some(address) = verified else {
-            return Ok(Some(
-                "no verified short address for plug; command dropped".into(),
-            ));
-        };
+        Ok(verified.map_or_else(
+            || {
+                AddressResolution::Unavailable(
+                    "no verified short address for plug; command dropped".into(),
+                )
+            },
+            AddressResolution::Verified,
+        ))
+    }
+
+    fn next_transaction(&mut self) -> u8 {
         self.transaction = self.transaction.wrapping_add(1);
-        let transaction = self.transaction;
+        self.transaction
+    }
+
+    fn dispatch(
+        &mut self,
+        actions: &[Action],
+        running: &impl Fn() -> bool,
+        report: &mut impl FnMut(Event),
+    ) -> Result<(), String> {
+        // AF confirmations identify a transaction with one byte. Never reuse an outstanding ID.
+        for batch in actions.chunks(usize::from(u8::MAX)) {
+            self.dispatch_batch(batch, running, report)?;
+        }
+        Ok(())
+    }
+
+    fn dispatch_batch(
+        &mut self,
+        actions: &[Action],
+        running: &impl Fn() -> bool,
+        report: &mut impl FnMut(Event),
+    ) -> Result<(), String> {
+        let mut resolved = Vec::with_capacity(actions.len());
+        for &action in actions {
+            match self.resolve_address(action.target.ieee, running) {
+                Ok(AddressResolution::Verified(address)) => resolved.push((action, address)),
+                Ok(AddressResolution::Unavailable(error)) => report(Event::Failed(action, error)),
+                Err(error) => {
+                    report(Event::Failed(action, error.clone()));
+                    return Err(error);
+                }
+            }
+        }
+        let mut pending = Vec::with_capacity(resolved.len());
+        let mut fault = None;
+        for (action, address) in resolved {
+            match self.enqueue(action, address, running) {
+                Ok(Ok(delivery)) => pending.push(delivery),
+                Ok(Err(reason)) => report(Event::Failed(action, reason)),
+                Err(error) => {
+                    report(Event::Failed(action, error.clone()));
+                    fault = Some(error);
+                    break;
+                }
+            }
+        }
+        for delivery in pending {
+            match self.confirm(&delivery, running) {
+                Ok(None) => report(Event::Confirmed(delivery.action)),
+                Ok(Some(reason)) => report(Event::Failed(delivery.action, reason)),
+                Err(error) => {
+                    report(Event::Failed(delivery.action, error.clone()));
+                    fault.get_or_insert(error);
+                }
+            }
+        }
+        fault.map_or(Ok(()), Err)
+    }
+
+    fn enqueue(
+        &mut self,
+        action: Action,
+        address: u16,
+        running: &impl Fn() -> bool,
+    ) -> Result<Result<PendingDelivery, String>, String> {
+        let transaction = self.next_transaction();
         let after = self.session.watermark();
+        let started = Instant::now();
         let packet =
             znp::data_request(address, action.target.endpoint, transaction, action.command);
         let accepted = self
@@ -291,13 +510,36 @@ impl<T: Read + Write> Radio<T> {
             .request(4, 1, &packet, running)
             .map_err(|error| format!("send outcome uncertain; no retry ({error})"))?;
         if let Err(error) = check_status(&accepted, "send rejected by dongle") {
-            return Ok(Some(error));
+            return Ok(Err(error));
         }
+        if let Some(state) = self.states.get_mut(&action.target) {
+            state.sent(action.command, after);
+        }
+        Ok(Ok(PendingDelivery {
+            action,
+            after,
+            transaction,
+            started,
+        }))
+    }
+
+    fn confirm(
+        &mut self,
+        delivery: &PendingDelivery,
+        running: &impl Fn() -> bool,
+    ) -> Result<Option<String>, String> {
         let confirmation = self
             .session
-            .wait(after, self.device_timeout, running, |frame| {
-                frame.is(0x44, 0x80) && frame.data.get(1..) == Some(&[ENDPOINT, transaction])
-            })
+            .wait(
+                delivery.after,
+                self.device_timeout
+                    .saturating_sub(delivery.started.elapsed()),
+                running,
+                |frame| {
+                    frame.is(0x44, 0x80)
+                        && frame.data.get(1..) == Some(&[ENDPOINT, delivery.transaction])
+                },
+            )
             .map_err(|error| format!("delivery uncertain; no retry ({error})"))?;
         let Some(confirmation) = confirmation else {
             return Err("delivery confirmation timed out; no retry".into());

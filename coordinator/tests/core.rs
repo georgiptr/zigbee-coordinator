@@ -39,8 +39,8 @@ fn friendly_names_are_used_for_display_and_rules_keep_stable_aliases() {
     assert_eq!(named.name(device(BUTTON)), Some("Desk button"));
     assert_eq!(named.name(device(IKEA)), Some("Kitchen lamp"));
     assert_eq!(
-        named.action(device(BUTTON), Command::Toggle),
-        config().action(device(BUTTON), Command::Toggle)
+        named.actions(device(BUTTON), Command::Toggle),
+        config().actions(device(BUTTON), Command::Toggle)
     );
     assert!(Config::parse(sample.replace("Desk button", " ").as_bytes()).is_err());
     let with_remote = sample.replace(
@@ -121,6 +121,15 @@ fn extended(sequence: u8, command: Command) -> Frame {
     Frame::new(0x44, 0x82, bytes)
 }
 
+fn on_off_message(source: Ieee, zcl: &[u8]) -> Frame {
+    let mut frame = extended(0, Command::Off);
+    frame.data[5..13].copy_from_slice(&source.0.to_le_bytes());
+    frame.data[25..27].copy_from_slice(&(zcl.len() as u16).to_le_bytes());
+    frame.data.truncate(27);
+    frame.data.extend_from_slice(zcl);
+    frame
+}
+
 fn endpoint_descriptor() -> Vec<u8> {
     vec![0, 0, 0, 0, 0, 12, 1, 4, 1, 5, 0, 0, 1, 6, 0, 1, 6, 0]
 }
@@ -137,25 +146,25 @@ fn configured_gestures_have_explicit_targets_and_hold_has_no_action() {
         command: Command::Toggle,
     };
     for address in [BUTTON, Ieee(BUTTON.0 + 1)] {
-        assert_eq!(live.action(device(address), Command::Toggle), Some(single));
-        assert_eq!(live.action(device(address), Command::On), Some(double));
-        assert_eq!(live.action(device(address), Command::Off), None);
+        assert_eq!(live.actions(device(address), Command::Toggle), &[single]);
+        assert_eq!(live.actions(device(address), Command::On), &[double]);
+        assert!(live.actions(device(address), Command::Off).is_empty());
     }
     assert_eq!(
-        live.action(
+        live.actions(
             Device {
                 ieee: BUTTON,
                 endpoint: 2
             },
             Command::On
         ),
-        None
+        &[]
     );
     let mut with_bom = b"\xef\xbb\xbf".to_vec();
     with_bom.extend_from_slice(EXAMPLE.as_bytes());
     let listen = Config::parse(&with_bom).unwrap();
     assert!(listen.listen_only);
-    assert_eq!(listen.action(device(BUTTON), Command::On), None);
+    assert!(listen.actions(device(BUTTON), Command::On).is_empty());
     assert_eq!(BUTTON.to_string(), "0011223344556601");
 }
 
@@ -184,6 +193,16 @@ fn malformed_or_ambiguous_configuration_fails_before_radio_use() {
         "\"target\": \"plug_lamp\"",
         "\"target\": \"button1\"",
         "back to source",
+    );
+    assert_invalid(
+        "\"target\": \"plug_lamp\"",
+        "\"target\": []",
+        "requires a target",
+    );
+    assert_invalid(
+        "\"target\": \"plug_lamp\"",
+        "\"target\": [\"plug_lamp\", \"plug_lamp\"]",
+        "duplicate target",
     );
     assert_invalid(
         "\"command\": \"on\"",
@@ -697,6 +716,197 @@ fn receives_routes_and_sends_each_gesture_once_to_its_current_address() {
             .collect::<Vec<_>>(),
         [0x88, 0x89]
     );
+}
+
+#[test]
+fn one_hold_toggles_all_targets_once_even_if_one_delivery_is_rejected() {
+    let mut sample: serde_json::Value = serde_json::from_str(EXAMPLE).unwrap();
+    sample["listen_only"] = false.into();
+    sample["devices"]["extra_lamp"] = serde_json::json!({
+        "ieee": "0011223344556605", "endpoint": 1
+    });
+    for source in ["button1", "button2"] {
+        sample["rules"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "source": source, "command": "off", "send": "toggle",
+                "target": ["plug_lamp", "plug_tv_lamp", "extra_lamp"]
+            }));
+    }
+    let cfg = Config::parse(&serde_json::to_vec(&sample).unwrap()).unwrap();
+    let targets = [IKEA, SONOFF, Ieee(0x0011223344556605)];
+    let expected = targets.map(|ieee| Action {
+        target: device(ieee),
+        command: Command::Toggle,
+    });
+    assert_eq!(
+        cfg.actions(device(Ieee(BUTTON.0 + 1)), Command::Off),
+        expected
+    );
+
+    let wire = Wire::default();
+    let mut radio = wire.radio();
+    let mut recent = RecentPresses::default();
+    let addresses = [0x9988, 0x6789, 0x5566];
+    for (target, address) in targets.into_iter().zip(addresses) {
+        wire.resolve_target(target, address);
+    }
+    wire.response(4, 1, [0], None);
+    wire.response(4, 1, [0], None);
+    // The dongle has to receive all three requests before any confirmation arrives.
+    wire.0.borrow_mut().responses.push_back(vec![
+        Frame::new(0x64, 1, [0]),
+        Frame::new(0x44, 0x80, [0, 1, 3]),
+        Frame::new(0x44, 0x80, [0, 1, 1]),
+        Frame::new(0x44, 0x80, [0xb7, 1, 2]),
+    ]);
+    let (events, result) = press(
+        &wire,
+        &mut radio,
+        &cfg,
+        &mut recent,
+        extended(1, Command::Off),
+    );
+    result.unwrap();
+    assert_eq!(events[1], Event::Confirmed(expected[0]));
+    assert!(matches!(&events[2], Event::Failed(action, _) if *action == expected[1]));
+    assert_eq!(events[3], Event::Confirmed(expected[2]));
+    let (events, result) = press(
+        &wire,
+        &mut radio,
+        &cfg,
+        &mut recent,
+        extended(1, Command::Off),
+    );
+    assert!(result.is_ok() && events.is_empty());
+    let sent = wire.sent(0x24, 1);
+    assert_eq!(sent.len(), addresses.len());
+    for ((frame, address), transaction) in sent.iter().zip(addresses).zip(1..) {
+        assert_eq!(
+            frame.data,
+            znp::data_request(address, 1, transaction, Command::Toggle)
+        );
+    }
+}
+
+#[test]
+fn relay_state_changes_toggle_followers_once_without_echoing_a_button_action() {
+    let mut sample: serde_json::Value = serde_json::from_str(EXAMPLE).unwrap();
+    sample["listen_only"] = false.into();
+    sample["rules"].as_array_mut().unwrap().extend([
+        serde_json::json!({"source":"button1", "command":"off", "target":["plug_lamp", "plug_tv_lamp"], "send":"toggle"}),
+        serde_json::json!({"source":"plug_lamp", "command":"state_change", "target":"plug_tv_lamp", "send":"toggle"}),
+    ]);
+    let cfg = Config::parse(&serde_json::to_vec(&sample).unwrap()).unwrap();
+    assert_eq!(cfg.state_sources().collect::<Vec<_>>(), [device(IKEA)]);
+    let wire = Wire::default();
+    let mut radio = wire.radio();
+    let mut recent = RecentPresses::default();
+    wire.resolve_target(IKEA, 0x9988);
+    wire.0.borrow_mut().responses.push_back(vec![
+        Frame::new(0x64, 1, [0]),
+        on_off_message(IKEA, &[0x18, 0, 0x0a, 0, 0, 0x10, 1]),
+        on_off_message(IKEA, &[0x18, 1, 1, 0, 0, 0, 0x10, 0]),
+    ]);
+    radio.initialize_states(&cfg, &|| true).unwrap();
+    radio
+        .step(&cfg, &mut recent, &|| true, |event| {
+            panic!("stale startup report triggered {event:?}")
+        })
+        .unwrap();
+    assert_eq!(
+        wire.sent(0x24, 1)[0].data,
+        znp::on_off_read_request(0x9988, 1, 1)
+    );
+
+    wire.resolve_target(IKEA, 0x9988);
+    wire.resolve_target(SONOFF, 0x6789);
+    wire.response(4, 1, [0], Some(Frame::new(0x44, 0x80, [0, 1, 2])));
+    wire.response(4, 1, [0], Some(Frame::new(0x44, 0x80, [0, 1, 3])));
+    let (events, result) = press(
+        &wire,
+        &mut radio,
+        &cfg,
+        &mut recent,
+        extended(1, Command::Off),
+    );
+    assert!(result.is_ok() && events.len() == 3);
+
+    for sequence in [7, 8] {
+        let report = on_off_message(IKEA, &[0x18, sequence, 0x0a, 0, 0, 0x10, 1]);
+        let (events, result) = press(&wire, &mut radio, &cfg, &mut recent, report);
+        assert!(result.is_ok() && events.is_empty());
+    }
+    wire.resolve_target(SONOFF, 0x6789);
+    wire.response(4, 1, [0], Some(Frame::new(0x44, 0x80, [0, 1, 4])));
+    let physical = on_off_message(IKEA, &[0x18, 9, 0x0a, 0, 0, 0x10, 0]);
+    let (events, result) = press(&wire, &mut radio, &cfg, &mut recent, physical);
+    result.unwrap();
+    assert_eq!(
+        events,
+        [
+            Event::StateChanged {
+                source: "plug_lamp".into(),
+                on: false
+            },
+            Event::Confirmed(Action {
+                target: device(SONOFF),
+                command: Command::Toggle
+            }),
+        ]
+    );
+    assert_eq!(wire.sent(0x24, 1).len(), 4);
+}
+
+#[test]
+fn unavailable_starting_state_uses_the_first_valid_report_without_toggling() {
+    let mut sample: serde_json::Value = serde_json::from_str(EXAMPLE).unwrap();
+    sample["listen_only"] = false.into();
+    sample["rules"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "source":"plug_lamp", "command":"state_change", "target":"plug_tv_lamp", "send":"toggle"
+        }));
+    let cfg = Config::parse(&serde_json::to_vec(&sample).unwrap()).unwrap();
+    let wire = Wire::default();
+    let mut radio = wire.radio();
+    let mut recent = RecentPresses::default();
+    wire.known_target(0xfffe);
+    wire.response(5, 0, [0x81], None);
+    radio.initialize_states(&cfg, &|| true).unwrap();
+    wire.resolve_target(IKEA, 0x9988);
+    wire.response(4, 1, [0x84], None);
+    radio.initialize_states(&cfg, &|| true).unwrap();
+
+    let mut invalid = on_off_message(IKEA, &[0x18, 7, 0x0a, 0, 0, 0x10, 2]);
+    invalid.data[4] = 2;
+    invalid.data[5..7].copy_from_slice(&0x9988u16.to_le_bytes());
+    let (events, result) = press(&wire, &mut radio, &cfg, &mut recent, invalid.clone());
+    assert!(result.is_ok() && events.is_empty());
+
+    let mut first = invalid;
+    first.data[33] = 1;
+    wire.resolve_source(Ieee(0));
+    let (events, result) = press(&wire, &mut radio, &cfg, &mut recent, first.clone());
+    assert!(result.is_ok() && events.is_empty());
+    wire.resolve_source(IKEA);
+    let (events, result) = press(&wire, &mut radio, &cfg, &mut recent, first.clone());
+    assert!(result.is_ok() && events.is_empty());
+    assert_eq!(wire.sent(0x24, 1).len(), 1);
+
+    first.data[33] = 0;
+    wire.resolve_source(IKEA);
+    wire.resolve_target(SONOFF, 0x6789);
+    wire.response(4, 1, [0], Some(Frame::new(0x44, 0x80, [0, 1, 2])));
+    let (events, result) = press(&wire, &mut radio, &cfg, &mut recent, first);
+    result.unwrap();
+    assert!(matches!(
+        events.as_slice(),
+        [Event::StateChanged { on: false, .. }, Event::Confirmed(_)]
+    ));
+    assert_eq!(wire.sent(0x24, 1).len(), 2);
 }
 
 #[test]

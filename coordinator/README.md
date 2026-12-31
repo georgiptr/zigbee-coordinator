@@ -23,7 +23,16 @@ Restart the tray app after editing `config.json`.
   aliases as their display names until you add names.
 
 A rule matches the source alias (IEEE and endpoint) and the incoming
-`off`, `on` or `toggle` command. It sends one configured command to one target.
+`off`, `on` or `toggle` command. Set `target` to one device alias or a list of
+distinct aliases. The Coordinator sends the configured command to each target
+without waiting for the previous target's delivery confirmation. It logs each
+delivery separately.
+
+Use `"command": "state_change"` for a relay that sends a boolean On/Off state
+report to the Coordinator. The Coordinator reads the starting state on connect,
+ignores repeated states, and filters out reports it expects from commands it
+sent itself. A relay that cannot be read on connect uses its first report as
+the starting state.
 A command with no matching rule is ignored. In the example, single press
 (`toggle`) controls IKEA, double press (`on`) toggles SONOFF, and hold
 (`off`) has no rule. Both buttons use the same mapping.

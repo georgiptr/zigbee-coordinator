@@ -133,9 +133,13 @@ impl<T: Read + Write> Session<T> {
     }
 
     pub fn next_event(&mut self, max_age: Duration) -> Option<Frame> {
-        while let Some((_, at, frame)) = self.events.pop_front() {
+        self.next_sequenced_event(max_age).map(|(_, frame)| frame)
+    }
+
+    pub fn next_sequenced_event(&mut self, max_age: Duration) -> Option<(u64, Frame)> {
+        while let Some((sequence, at, frame)) = self.events.pop_front() {
             if at.elapsed() <= max_age {
-                return Some(frame);
+                return Some((sequence, frame));
             }
         }
         None
@@ -262,6 +266,30 @@ fn short_source(data: &[u8]) -> Option<SourceAddress> {
 
 impl Incoming {
     pub fn parse(frame: &Frame) -> Option<Self> {
+        let received = ApplicationMessage::parse(frame)?;
+        let &[control, sequence, command] = received.zcl else {
+            return None;
+        };
+        if control & !0x10 != 1 {
+            return None;
+        }
+        Some(Self {
+            address: received.address,
+            endpoint: received.endpoint,
+            sequence,
+            command: Command::from_id(command)?,
+        })
+    }
+}
+
+pub struct ApplicationMessage<'a> {
+    pub address: SourceAddress,
+    pub endpoint: u8,
+    zcl: &'a [u8],
+}
+
+impl<'a> ApplicationMessage<'a> {
+    pub fn parse(frame: &'a Frame) -> Option<Self> {
         let data = &frame.data;
         if le16(data)? != 0 || le16(data.get(2..)?)? != ON_OFF {
             return None;
@@ -291,24 +319,38 @@ impl Incoming {
                 _ => return None,
             };
         // Z-Stack 3 firmware appends the MAC source address and radius.
-        let &[control, sequence, command, ref trailer @ ..] = zcl else {
-            return None;
-        };
-        if length != 3
-            || !matches!(trailer.len(), 0 | 3)
+        if !matches!(zcl.len().checked_sub(length), Some(0 | 3))
             || destination != ENDPOINT
             || broadcast != 0
             || !(1..=240).contains(&endpoint)
-            || control & !0x10 != 1
         {
             return None;
         }
         Some(Self {
             address,
             endpoint,
-            sequence,
-            command: Command::from_id(command)?,
+            zcl: &zcl[..length],
         })
+    }
+
+    pub fn on_off_report(&self) -> Option<bool> {
+        match *self.zcl {
+            [control, _, 0x0a, 0, 0, 0x10, value @ 0..=1] if control & !0x10 == 0x08 => {
+                Some(value != 0)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn on_off_read(&self, sequence: u8) -> Option<bool> {
+        match *self.zcl {
+            [control, id, 0x01, 0, 0, 0, 0x10, value @ 0..=1]
+                if control & !0x10 == 0x08 && id == sequence =>
+            {
+                Some(value != 0)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -380,5 +422,12 @@ pub fn data_request(address: u16, endpoint: u8, id: u8, command: Command) -> [u8
         0x11,
         id,
         command as u8,
+    ]
+}
+
+pub fn on_off_read_request(address: u16, endpoint: u8, id: u8) -> [u8; 15] {
+    let [low, high] = address.to_le_bytes();
+    [
+        low, high, endpoint, ENDPOINT, 6, 0, id, 0x10, 30, 5, 0x10, id, 0, 0, 0,
     ]
 }

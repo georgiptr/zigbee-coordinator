@@ -93,13 +93,39 @@ pub struct Action {
     pub command: Command,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[serde(rename_all = "snake_case")]
+enum Trigger {
+    Off,
+    On,
+    Toggle,
+    StateChange,
+}
+
+impl From<Command> for Trigger {
+    fn from(command: Command) -> Self {
+        match command {
+            Command::Off => Self::Off,
+            Command::On => Self::On,
+            Command::Toggle => Self::Toggle,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Rule {
     source: String,
-    command: Command,
-    target: String,
+    command: Trigger,
+    target: Targets,
     send: Command,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Targets {
+    One(String),
+    Many(Vec<String>),
 }
 
 #[derive(Debug, Deserialize)]
@@ -122,7 +148,7 @@ pub struct Config {
     pub listen_only: bool,
     pub remote_listen: Option<Ipv4Addr>,
     names: BTreeMap<Device, String>,
-    rules: BTreeMap<(Device, Command), Action>,
+    rules: BTreeMap<(Device, Trigger), Vec<Action>>,
 }
 
 impl Config {
@@ -179,18 +205,32 @@ impl Config {
                     .ok_or_else(|| format!("rule references unknown device {name:?}"))
             };
             let source = resolve(&rule.source)?;
-            let target = resolve(&rule.target)?;
-            if source.ieee == target.ieee {
-                return Err(format!(
-                    "rule sends back to source device {:?}",
-                    rule.source
-                ));
-            }
-            let action = Action {
-                target,
-                command: rule.send,
+            let targets = match &rule.target {
+                Targets::One(name) => std::slice::from_ref(name),
+                Targets::Many(names) => names.as_slice(),
             };
-            if rules.insert((source, rule.command), action).is_some() {
+            if targets.is_empty() {
+                return Err(format!("rule for {:?} requires a target", rule.source));
+            }
+            let mut seen = BTreeSet::new();
+            let mut actions = Vec::with_capacity(targets.len());
+            for name in targets {
+                let target = resolve(name)?;
+                if source.ieee == target.ieee {
+                    return Err(format!(
+                        "rule sends back to source device {:?}",
+                        rule.source
+                    ));
+                }
+                if !seen.insert(target) {
+                    return Err(format!("duplicate target {name:?} for {:?}", rule.source));
+                }
+                actions.push(Action {
+                    target,
+                    command: rule.send,
+                });
+            }
+            if rules.insert((source, rule.command), actions).is_some() {
                 return Err(format!(
                     "duplicate rule for {} {:?}",
                     rule.source, rule.command
@@ -211,11 +251,27 @@ impl Config {
         self.names.get(&device).map(String::as_str)
     }
 
-    pub fn action(&self, source: Device, command: Command) -> Option<Action> {
+    pub fn actions(&self, source: Device, command: Command) -> &[Action] {
+        self.trigger_actions(source, command.into())
+    }
+
+    pub fn state_actions(&self, source: Device) -> &[Action] {
+        self.trigger_actions(source, Trigger::StateChange)
+    }
+
+    pub fn state_sources(&self) -> impl Iterator<Item = Device> + '_ {
+        self.rules
+            .keys()
+            .filter_map(|&(source, trigger)| (trigger == Trigger::StateChange).then_some(source))
+    }
+
+    fn trigger_actions(&self, source: Device, trigger: Trigger) -> &[Action] {
         if self.listen_only {
-            return None;
+            return &[];
         }
-        self.rules.get(&(source, command)).copied()
+        self.rules
+            .get(&(source, trigger))
+            .map_or(&[], Vec::as_slice)
     }
 }
 
